@@ -1,0 +1,75 @@
+diff --git a/src/lgfx/v1/panel/Panel_AMOLED.cpp b/src/lgfx/v1/panel/Panel_AMOLED.cpp
+index 5008889..3a86960 100644
+--- a/src/lgfx/v1/panel/Panel_AMOLED.cpp
++++ b/src/lgfx/v1/panel/Panel_AMOLED.cpp
+@@ -651,12 +651,27 @@ namespace lgfx
+             uint16_t xe = _range_mod.right  | 1;
+             uint16_t ye = _range_mod.bottom | 1;
+ 
++            const bool flip = _flip_width != 0;
++            if (flip)
++            {
++                xe = std::min<uint16_t>(xe, _flip_width - 1);
++                if (xs > xe)
++                {
++                    _range_mod.top = INT16_MAX;
++                    _range_mod.left = INT16_MAX;
++                    _range_mod.right = 0;
++                    _range_mod.bottom = 0;
++                    return;
++                }
++            }
++
+             uint16_t w1 = xe - xs + 1 ; // Corrected width
+             uint16_t h1 = ye - ys + 1;  // Corrected height
+ 
+             // ESP_LOGD("LGFX", "x(%d=>%d), y(%d=>%d), w(%d=>%d), h(%d=>%d)", x, x0, y, y0, w, w1, h, h1);
+ 
+-            _panel->setWindow(xs, ys, xe, ye);
++            if (flip) _panel->setWindow(_flip_width - 1 - xe, _cfg.panel_height - 1 - ye, _flip_width - 1 - xs, _cfg.panel_height - 1 - ys);
++            else      _panel->setWindow(xs, ys, xe, ye);
+             uint8_t bpp = _write_bits >> 3; // bytes per pixel
+             size_t wb = w1 * bpp; // bytes per line
+             size_t stride = _cfg.panel_width * bpp; // bytes per line in framebuffer
+@@ -671,8 +686,22 @@ namespace lgfx
+             for( int i = 0; i < h1; i++)
+             {
+                 auto lb = buf[i & 1];//s->getDMABuffer(wb);
+-                memcpy(lb,  &_frame_buffer[fbpos], wb);
+-                fbpos += stride; // next line
++                if (flip)
++                {
++                    // Last line first, last pixel first, two pixels at a time. The width is always even.
++                    auto src = reinterpret_cast<const uint32_t*>(&_frame_buffer[(ye - i) * stride + xs * bpp]) + w1 / 2;
++                    auto dst = reinterpret_cast<uint32_t*>(lb);
++                    for (int n = w1 / 2; n > 0; --n)
++                    {
++                        const uint32_t two = *--src;
++                        *dst++ = (two << 16) | (two >> 16);
++                    }
++                }
++                else
++                {
++                    memcpy(lb,  &_frame_buffer[fbpos], wb);
++                    fbpos += stride; // next line
++                }
+                 bus->writeBytes(lb, wb, false, true);
+             }
+ //*/
+diff --git a/src/lgfx/v1/panel/Panel_AMOLED.hpp b/src/lgfx/v1/panel/Panel_AMOLED.hpp
+index baabda6..aed85e1 100644
+--- a/src/lgfx/v1/panel/Panel_AMOLED.hpp
++++ b/src/lgfx/v1/panel/Panel_AMOLED.hpp
+@@ -50,7 +50,12 @@ namespace lgfx
+ 
+             void display(uint_fast16_t x, uint_fast16_t y, uint_fast16_t w, uint_fast16_t h) override;
+ 
++            // Turn the picture by 180 degrees on its way to the panel. visible_width is the number of
++            // framebuffer columns behind the glass, 0 = off. Needs 16 bit color.
++            void setFlip(uint16_t visible_width) { _flip_width = visible_width; }
++
+         protected:
++            uint16_t _flip_width = 0;
+             uint8_t* _frame_buffer = nullptr;
+             Panel_AMOLED* _panel = nullptr;
+         };

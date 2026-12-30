@@ -160,6 +160,12 @@ public:
         }
     }
 
+    void setFlipped(bool flipped)
+    {
+        // The buffer is two columns wider than the glass.
+        if (auto fbPanel = _panel_instance.getPanelFb()) fbPanel->setFlip(flipped ? display_probe::ScreenHeight : 0);
+    }
+
     void setBrightness(uint8_t brightness)
     {
         _panel_instance.setBrightness(brightness);
@@ -267,9 +273,32 @@ void Hal::display_init()
         _display.reset();
     }
 
+    {
+        Settings settings(std::string(Hal::SettingsNs), false);
+        setDisplayFlipped(settings.GetBool("disp_flip", false));
+    }
+
     // Load brightness from settings
     auto brightness = getBackLightBrightness(true);
     setBackLightBrightness(brightness, false);
+}
+
+void Hal::setDisplayFlipped(bool flipped, bool saveToSettings)
+{
+    if (!_display) return;
+    if (flipped != isDisplayFlipped()) {
+        _display_flipped = flipped;
+        _display->waitDisplay();
+        _display->setFlipped(flipped);
+        // The buffer already holds the picture, send all of it again the other way round.
+        _display->display(0, 0, _display->width(), _display->height());
+    }
+
+    if (saveToSettings) {
+        Settings settings(std::string(Hal::SettingsNs), true);
+        settings.SetBool("disp_flip", flipped);
+        mclog::tagInfo(_tag, "display flip saved to settings: {}", flipped);
+    }
 }
 
 LGFX_Device &Hal::getDisplay()

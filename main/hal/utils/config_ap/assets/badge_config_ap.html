@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>Badge Manager</title>
+  <title>StopWatch Images</title>
   <style>
     :root {
       color-scheme: light;
@@ -121,7 +121,8 @@
       display: flex;
       justify-content: space-between;
       align-items: center;
-      gap: 10px;
+      flex-wrap: wrap;
+      gap: 4px;
       margin-top: 10px;
       font-size: 13px;
       font-weight: 700;
@@ -190,6 +191,20 @@
       overflow: hidden;
       background: linear-gradient(180deg, #ffffff, #edf3ff);
       box-shadow: inset 0 0 0 1px rgba(23, 111, 242, 0.12);
+    }
+
+    #gifPreview {
+      position: absolute;
+      max-width: none;
+      pointer-events: none;
+      user-select: none;
+    }
+
+    .free-space {
+      margin-top: 14px;
+      font-size: 13px;
+      color: var(--muted);
+      text-align: center;
     }
 
     canvas {
@@ -340,12 +355,13 @@
 </head>
 <body>
   <main class="card">
-    <h1>Badge Manager</h1>
+    <h1>StopWatch Images</h1>
 
     <section class="section-grid">
       <section class="panel">
         <h2>Slots</h2>
         <div id="slotsGrid" class="slots-grid"></div>
+        <div id="freeSpace" class="free-space"></div>
         <div class="toolbar">
           <button id="setActive" type="button" class="ghost">Set Active</button>
           <button id="deleteSlot" type="button" class="secondary">Delete</button>
@@ -360,19 +376,20 @@
             <div class="crop-frame" id="cropFrame">
               <div class="crop-viewport">
                 <canvas id="previewCanvas" width="466" height="466"></canvas>
+                <img id="gifPreview" alt="" hidden />
               </div>
             </div>
           </div>
 
           <div class="controls">
-            <input id="file" class="file" type="file" accept="image/jpeg,image/jpg" />
+            <input id="file" class="file" type="file" accept="image/png,image/jpeg,image/gif,image/webp,image/bmp" />
             <label>
               Zoom
               <input id="zoomRange" type="range" min="1" max="4" step="0.01" value="1" />
             </label>
             <div class="color-row">
               <label for="bgColor">Background</label>
-              <input id="bgColor" class="color-input" type="color" value="#edf3ff" />
+              <input id="bgColor" class="color-input" type="color" value="#000000" />
             </div>
           </div>
         </div>
@@ -391,7 +408,9 @@
   </main>
 
   <script>
-    const DEFAULT_JPEG_QUALITY = 0.84;
+    const DEFAULT_JPEG_QUALITY = 0.92;
+    const MAX_GIF_PIXELS = 800 * 800;
+    const THUMBNAIL_SIZE = 160;
 
     const fileInput = document.getElementById('file');
     const uploadButton = document.getElementById('upload');
@@ -405,10 +424,13 @@
     const cropFrame = document.getElementById('cropFrame');
     const zoomRange = document.getElementById('zoomRange');
     const bgColorInput = document.getElementById('bgColor');
+    const gifPreview = document.getElementById('gifPreview');
+    const freeSpaceNode = document.getElementById('freeSpace');
     const context = previewCanvas.getContext('2d');
 
     const editorState = {
       image: null,
+      gifFile: null,
       scale: 1,
       baseScale: 1,
       offsetX: 0,
@@ -489,11 +511,11 @@
 
     function drawPreview() {
       context.clearRect(0, 0, 466, 466);
-      context.fillStyle = bgColorInput.value || '#edf3ff';
+      context.fillStyle = bgColorInput.value || '#000000';
       context.fillRect(0, 0, 466, 466);
 
       if (!editorState.image) {
-        context.fillStyle = '#5d6b85';
+        context.fillStyle = '#8fa0c0';
         context.font = '18px sans-serif';
         context.textAlign = 'center';
         context.fillText('Select an image', 233, 220);
@@ -501,6 +523,15 @@
       }
 
       constrainOffsets();
+      if (editorState.gifFile) {
+        // The browser plays the GIF itself, a canvas would only show the first frame.
+        const percent = (value) => `${value / 466 * 100}%`;
+        gifPreview.style.left = percent(editorState.offsetX);
+        gifPreview.style.top = percent(editorState.offsetY);
+        gifPreview.style.width = percent(editorState.image.width * editorState.scale);
+        gifPreview.style.height = percent(editorState.image.height * editorState.scale);
+        return;
+      }
       context.drawImage(
         editorState.image,
         editorState.offsetX,
@@ -511,8 +542,22 @@
     }
 
     async function loadSelectedImage(file) {
+      const head = new TextDecoder('latin1').decode(await file.slice(0, 6).arrayBuffer());
+      const isGif = head === 'GIF87a' || head === 'GIF89a';
       const bitmap = await createImageBitmap(file);
+      if (isGif && bitmap.width * bitmap.height > MAX_GIF_PIXELS) {
+        throw new Error(`This GIF is ${bitmap.width}x${bitmap.height} pixels. Resize it to 800x800 or less first.`);
+      }
+      if (gifPreview.src) {
+        URL.revokeObjectURL(gifPreview.src);
+        gifPreview.removeAttribute('src');
+      }
       editorState.image = bitmap;
+      editorState.gifFile = isGif ? file : null;
+      gifPreview.hidden = !isGif;
+      if (isGif) {
+        gifPreview.src = URL.createObjectURL(file);
+      }
       fitImageToCanvas(bitmap);
       drawPreview();
     }
@@ -526,8 +571,13 @@
       return text ? JSON.parse(text) : {};
     }
 
+    function formatSize(bytes) {
+      return bytes >= 1048576 ? `${(bytes / 1048576).toFixed(1)} MB` : `${Math.ceil(bytes / 1024)} KB`;
+    }
+
     function renderState(state) {
       editorState.badgeState = state;
+      freeSpaceNode.textContent = `${formatSize(state.freeBytes)} free`;
 
       const hasCurrentSelection = state.slots.some((slot) => slot.slot === editorState.selectedSlot);
       if (!hasCurrentSelection) {
@@ -543,12 +593,14 @@
         const thumb = slot.hasImage
           ? `<img src="${slot.imageUrl}&t=${Date.now()}" alt="Slot ${slot.slot + 1}" />`
           : `<span class="slot-empty">Empty</span>`;
-        const badge = slot.isActive ? '<span class="badge">Active</span>' : '';
+        const badge = (slot.isAnimated ? '<span class="badge">GIF</span>' : '')
+          + (slot.isActive ? '<span class="badge">Active</span>' : '');
+        const size = slot.hasImage ? ` title="${formatSize(slot.size)}"` : '';
         tile.innerHTML = `
           <div class="slot-thumb">${thumb}</div>
           <div class="slot-footer">
-            <div>Slot ${slot.slot + 1}</div>
-            ${badge}
+            <div${size}>Slot ${slot.slot + 1}</div>
+            <div>${badge}</div>
           </div>
         `;
         slotsGrid.appendChild(tile);
@@ -590,9 +642,47 @@
       }
     }
 
-    async function renderUploadBlob() {
+    async function toJpeg(canvas) {
       return new Promise((resolve) => {
-        previewCanvas.toBlob((blob) => resolve(blob), 'image/jpeg', DEFAULT_JPEG_QUALITY);
+        canvas.toBlob((blob) => resolve(blob), 'image/jpeg', DEFAULT_JPEG_QUALITY);
+      });
+    }
+
+    async function renderThumbnail() {
+      const canvas = document.createElement('canvas');
+      canvas.width = canvas.height = THUMBNAIL_SIZE;
+      const draw = canvas.getContext('2d');
+      const factor = THUMBNAIL_SIZE / 466;
+      draw.fillStyle = bgColorInput.value;
+      draw.fillRect(0, 0, THUMBNAIL_SIZE, THUMBNAIL_SIZE);
+      draw.drawImage(
+        editorState.image,
+        editorState.offsetX * factor,
+        editorState.offsetY * factor,
+        editorState.image.width * editorState.scale * factor,
+        editorState.image.height * editorState.scale * factor
+      );
+      return toJpeg(canvas);
+    }
+
+    // XMLHttpRequest instead of fetch, because only that reports the upload progress.
+    function send(url, body, onProgress) {
+      return new Promise((resolve, reject) => {
+        const request = new XMLHttpRequest();
+        request.open('POST', url);
+        request.setRequestHeader('Content-Type', 'application/octet-stream');
+        if (onProgress) {
+          request.upload.onprogress = (event) => onProgress(event.loaded / event.total);
+        }
+        request.onload = () => {
+          if (request.status === 200) {
+            resolve(request.responseText ? JSON.parse(request.responseText) : {});
+          } else {
+            reject(new Error(request.responseText || 'Upload failed'));
+          }
+        };
+        request.onerror = () => reject(new Error('Connection lost. Is the phone or computer still on the StopWatch Wi-Fi?'));
+        request.send(body);
       });
     }
 
@@ -607,21 +697,22 @@
       setStatus(`Uploading to slot ${slot + 1}...`);
 
       try {
-        const blob = await renderUploadBlob();
-        const response = await fetch(`/upload?slot=${slot}`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'image/jpeg',
-          },
-          body: blob,
+        const gif = editorState.gifFile;
+        const body = gif || await toJpeg(previewCanvas);
+        const view = new URLSearchParams({
+          slot,
+          type: gif ? 'gif' : 'jpg',
+          scale: editorState.scale.toFixed(5),
+          x: editorState.offsetX.toFixed(2),
+          y: editorState.offsetY.toFixed(2),
+          bg: bgColorInput.value.slice(1),
         });
+        const result = await send(`/upload?${view}`, body, (progress) => {
+          setStatus(progress < 1 ? `Uploading ${formatSize(body.size)}: ${Math.floor(progress * 100)}%` : 'Storing...');
+        });
+        // The overview shows this small picture, otherwise it would download every GIF completely.
+        await send(`/upload?slot=${slot}&type=thumb`, await renderThumbnail()).catch(() => {});
 
-        const text = await response.text();
-        if (!response.ok) {
-          throw new Error(text || 'Upload failed');
-        }
-
-        const result = text ? JSON.parse(text) : {};
         await refreshState();
         setStatus(result.message || 'Upload complete.');
       } catch (error) {
@@ -646,17 +737,11 @@
         return;
       }
 
-      if (!/image\/jpeg/.test(file.type) && !/\.jpe?g$/i.test(file.name)) {
-        setStatus('Please select an image.', true);
-        fileInput.value = '';
-        return;
-      }
-
       try {
         await loadSelectedImage(file);
         setStatus('Image loaded.');
       } catch (error) {
-        setStatus('Failed to decode the selected image.', true);
+        setStatus(error.name === 'Error' ? error.message : 'This file cannot be read as an image.', true);
       }
     });
 

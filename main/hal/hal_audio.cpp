@@ -255,6 +255,14 @@ private:
 
         dsps_wind_hann_f32(_spectrum_window.data(), spectrum_fft_size);
 
+        // Power weights of the A curve (IEC 61672), 1.0 at 1 kHz.
+        for (int bin = 1; bin < spectrum_fft_size / 2; ++bin) {
+            const float f2 = std::pow(static_cast<float>(bin) * sample_rate / spectrum_fft_size, 2.0f);
+            const float a  = 1.2589f * 148693636.0f * f2 * f2 /
+                            ((f2 + 424.36f) * std::sqrt((f2 + 11599.29f) * (f2 + 544496.41f)) * (f2 + 148693636.0f));
+            _a_weighting[bin] = a * a;
+        }
+
         constexpr int max_bin = spectrum_fft_size / 2;
         const float nyquist   = static_cast<float>(sample_rate) * 0.5f;
         const float min_hz    = static_cast<float>(sample_rate) / static_cast<float>(spectrum_fft_size);
@@ -286,16 +294,78 @@ private:
             return false;
         }
 
+        // The recordings right after a gain change are a mix of both gains, leave them out.
+        if (_range_settling > 0) {
+            --_range_settling;
+            return false;
+        }
+
         std::move(_spectrum_time_domain.begin() + spectrum_hop_size, _spectrum_time_domain.end(),
                   _spectrum_time_domain.begin());
 
+        const float scale = mic_ranges[_mic_range].scale / 32768.0f;
+        int peak          = 0;
         for (int i = 0; i < spectrum_hop_size; ++i) {
+            peak = std::max(peak, std::abs(static_cast<int>(_spectrum_pcm_hop[i])));
             _spectrum_time_domain[spectrum_fft_size - spectrum_hop_size + i] =
-                static_cast<float>(_spectrum_pcm_hop[i]) / 32768.0f;
+                static_cast<float>(_spectrum_pcm_hop[i]) * scale;
         }
+        _update_mic_range(peak);
 
         _spectrum_samples_ready = std::min<std::size_t>(_spectrum_samples_ready + spectrum_hop_size, spectrum_fft_size);
         return true;
+    }
+
+    // The normal gain overloads the microphone input at party volume. Switch it down when the signal gets close
+    // to the limit and back up after some quiet seconds. The samples are scaled to compensate.
+    void _update_mic_range(int peak)
+    {
+        constexpr int too_loud   = 24000;
+        constexpr int quiet      = 3000;  // still 2x below the limit after going 12 dB up
+        constexpr int quiet_hops = 4 * sample_rate / spectrum_hop_size;
+
+        int next    = _mic_range;
+        _quiet_hops = peak < quiet ? _quiet_hops + 1 : 0;
+        if (peak > too_loud) {
+            next = std::min<int>(_mic_range + 1, mic_ranges.size() - 1);
+        } else if (_quiet_hops > quiet_hops) {
+            next = std::max(_mic_range - 1, 0);
+        }
+        if (next == _mic_range) return;
+
+        const auto& range = mic_ranges[next];
+        constexpr int pga_register = 0x14;
+        if (esp_codec_dev_set_in_gain(_codec_dev, range.digital_db) != ESP_CODEC_DEV_OK ||
+            esp_codec_dev_write_reg(_codec_dev, pga_register, 0x10 | (range.analog_db / 3)) != ESP_CODEC_DEV_OK) {
+            mclog::tagWarn(_tag, "mic range change failed");
+        }
+        mclog::tagInfo(_tag, "mic range {} -> {}", _mic_range, next);
+        _mic_range      = next;
+        _quiet_hops     = 0;
+        _range_settling = 10;
+    }
+
+    void _update_waveform(Hal::AudioSpectrumFrame& frame, float mean)
+    {
+        float power = 0.0f;
+        for (float sample : _spectrum_time_domain) {
+            power += (sample - mean) * (sample - mean);
+        }
+        frame.rms = std::sqrt(power / static_cast<float>(spectrum_fft_size));
+
+        // Start on a rising zero crossing so the picture stands still for a steady tone.
+        constexpr int span = Hal::AudioSpectrumFrame::waveCount * 2;
+        int start          = 0;
+        for (int i = 1; i < spectrum_fft_size - span; ++i) {
+            if (_spectrum_time_domain[i - 1] < mean && _spectrum_time_domain[i] >= mean) {
+                start = i;
+                break;
+            }
+        }
+        for (std::size_t i = 0; i < Hal::AudioSpectrumFrame::waveCount; ++i) {
+            const auto* pair = &_spectrum_time_domain[start + i * 2];
+            frame.wave[i]    = (pair[0] + pair[1]) * 0.5f - mean;
+        }
     }
 
     void _process_spectrum_frame(Hal::AudioSpectrumFrame& frame)
@@ -305,6 +375,8 @@ private:
             mean += sample;
         }
         mean /= static_cast<float>(spectrum_fft_size);
+
+        _update_waveform(frame, mean);
 
         for (int i = 0; i < spectrum_fft_size; ++i) {
             float sample                    = (_spectrum_time_domain[i] - mean) * _spectrum_window[i];
@@ -318,6 +390,16 @@ private:
         if (dsps_bit_rev_fc32(_spectrum_fft_buffer.data(), spectrum_fft_size) != ESP_OK) {
             return;
         }
+
+        // Mean square from the spectrum, with the energy lost in the Hann window (3/8) put back.
+        float weighted = 0.0f;
+        for (int bin = 1; bin < spectrum_fft_size / 2; ++bin) {
+            const float re = _spectrum_fft_buffer[bin * 2];
+            const float im = _spectrum_fft_buffer[bin * 2 + 1];
+            weighted += (re * re + im * im) * _a_weighting[bin];
+        }
+        constexpr float n = spectrum_fft_size;
+        frame.weightedRms = std::sqrt(weighted * 2.0f / (n * n * 0.375f));
 
         float peak_bin_magnitude = 0.0f;
         int peak_bin_index       = 0;
@@ -371,7 +453,7 @@ private:
         float frame_reference = std::max(top1 * 0.80f + top2 * 0.14f + top3 * 0.06f, 0.0015f);
         float norm_alpha      = frame_reference > _spectrum_normalization_level ? 0.44f : 0.16f;
         _spectrum_normalization_level += (frame_reference - _spectrum_normalization_level) * norm_alpha;
-        _spectrum_normalization_level = std::clamp(_spectrum_normalization_level, 0.0015f, 1.0f);
+        _spectrum_normalization_level = std::clamp(_spectrum_normalization_level, 0.0015f, 100.0f);
 
         if (peak_bin_magnitude > 0.0f) {
             float refined_bin = static_cast<float>(peak_bin_index);
@@ -407,7 +489,26 @@ private:
             _spectrum_smoothed_bands[band] += (normalized - _spectrum_smoothed_bands[band]) * smooth_alpha;
             frame.bands[band] = std::clamp(_spectrum_smoothed_bands[band], 0.0f, 1.0f);
         }
+        frame.rawBands = _spectrum_raw_bands;
+        ++frame.sequence;
     }
+
+    struct MicRange {
+        float digital_db;
+        int analog_db;
+        float scale;  // relative to the first range
+    };
+    // Analog gain goes down first: with the digital gain up, an overloaded converter always shows as full scale.
+    static constexpr std::array<MicRange, 4> mic_ranges{{
+        {30.0f, 30, 1.0f},
+        {30.0f, 18, 3.98107f},
+        {30.0f, 6, 15.8489f},
+        {18.0f, 6, 63.0957f},
+    }};
+    int _mic_range      = 0;
+    int _quiet_hops     = 0;
+    int _range_settling = 0;
+    std::array<float, spectrum_fft_size / 2> _a_weighting = {};
 
     i2s_chan_handle_t _tx_handle          = NULL;
     i2s_chan_handle_t _rx_handle          = NULL;

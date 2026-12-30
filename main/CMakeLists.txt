@@ -41,6 +41,10 @@ set(STOPWATCH_LAUNCHER_STRIP_ROWS 16 CACHE STRING "Launcher RGB565 strip height"
 set_source_files_properties("apps/app_launcher/view/view.cpp" PROPERTIES
     COMPILE_DEFINITIONS "STOPWATCH_LAUNCHER_STRIP_ROWS=${STOPWATCH_LAUNCHER_STRIP_ROWS}")
 
+# The visualizer scenes draw every pixel in software, so they are worth the extra optimization.
+file(GLOB VISUALIZER_SCENES RELATIVE "${CMAKE_CURRENT_LIST_DIR}" "${CMAKE_CURRENT_LIST_DIR}/apps/app_visualizer/scenes/*.cpp")
+set_source_files_properties(${VISUALIZER_SCENES} PROPERTIES COMPILE_OPTIONS "-O3;-ffast-math")
+
 target_compile_options(${COMPONENT_LIB} PRIVATE
     $<$<COMPILE_LANGUAGE:CXX>:-std=gnu++20>
 )

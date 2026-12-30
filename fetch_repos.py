@@ -22,7 +22,7 @@ def fetch_dependencies():
         path = PROJECT_DIR / repo["path"]
         if not path.exists():
             path.parent.mkdir(parents=True, exist_ok=True)
-            git(PROJECT_DIR, "clone", "--no-checkout", repo["url"], str(path))
+            git(PROJECT_DIR, "clone", "-c", "core.autocrlf=false", "--no-checkout", repo["url"], str(path))
 
         ref = repo["branch"] + "^{commit}"
         target = git(path, "rev-parse", "--verify", ref, check=False, quiet=True)

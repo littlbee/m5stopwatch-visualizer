@@ -1,0 +1,101 @@
+diff --git a/src/render/codec_gif.cc b/src/render/codec_gif.cc
+index 8212052..95a6210 100644
+--- a/src/render/codec_gif.cc
++++ b/src/render/codec_gif.cc
+@@ -20,7 +20,7 @@ constexpr int16_t kDefaultWidth = 320;
+ 
+ struct GifPalette {
+   uint8_t bytes[768];
+-  int size = 0;
++  int size = 0;  // may be smaller than the index range, viewers show the missing colors as black
+ 
+   bool Read(detail::BufferedStreamReader& reader, uint8_t flags) {
+     size = 2 << (flags & 7);
+@@ -28,6 +28,9 @@ struct GifPalette {
+   }
+ 
+   Color Lookup(int index) const {
++    if (index >= size) {
++      return {0, 0, 0, 255};
++    }
+     const auto* rgb = bytes + index * 3;
+     return {rgb[0], rgb[1], rgb[2], 255};
+   }
+@@ -62,9 +65,6 @@ CodecStatus ReadHeader(detail::BufferedStreamReader& reader, GifHeader& header)
+     if (!header.palette.Read(reader, bytes[10])) {
+       return reader.Error();
+     }
+-    if (bytes[11] >= header.palette.size) {
+-      return CodecStatus::kInvalidData;
+-    }
+     header.info.has_global_palette = true;
+     header.info.has_background_color = true;
+     header.info.background_color = header.palette.Lookup(bytes[11]);
+@@ -179,7 +179,7 @@ CodecStatus ReadImage(GifState& state, Frame& frame) {
+     }
+     frame.palette = &state.local;
+   }
+-  if (frame.palette->size == 0 || frame.transparent >= frame.palette->size) {
++  if (frame.palette->size == 0) {
+     return CodecStatus::kInvalidData;
+   }
+   frame.code_size = reader.ReadByte();
+@@ -194,6 +194,8 @@ CodecStatus ReadFrame(GifState& state, Frame& frame) {
+   auto& reader = state.reader;
+   for (;;) {
+     switch (reader.ReadByte()) {
++      case 0x00:  // padding between blocks
++        break;
+       case 0x3b:
+         state.ended = true;
+         return CodecStatus::kOk;
+@@ -244,7 +246,11 @@ class GifCodes {
+     return code;
+   }
+ 
++  // Moves to the end of the image data, also when the decoder stopped early.
+   bool Finish() {
++    if (ended_) {
++      return true;
++    }
+     if (remaining_ < 0 || !reader_.Skip(remaining_)) {
+       return false;
+     }
+@@ -258,6 +264,7 @@ class GifCodes {
+         remaining_ = reader_.ReadByte();
+       }
+       if (remaining_ <= 0) {
++        ended_ = remaining_ == 0;
+         remaining_ = -1;
+         return -1;
+       }
+@@ -275,6 +282,7 @@ class GifCodes {
+   detail::BufferedStreamReader& reader_;
+   std::span<const uint8_t> payload_;
+   int remaining_ = 0;
++  bool ended_ = false;
+   unsigned buffer_ = 0;
+   int bits_ = 0;
+ };
+@@ -306,10 +314,6 @@ class GifRows {
+       }
+       const int count = std::min<int>(indices.size(), frame_.width - x_);
+       const auto pixels = indices.first(count);
+-      if (std::any_of(pixels.begin(), pixels.end(),
+-                      [this](uint8_t index) { return index >= frame_.palette->size; })) {
+-        return false;
+-      }
+       const int visible = std::min(count, frame_.info.frame_rect.width - x_);
+       if (visible > 0) {
+         std::memcpy(line_ + x_, pixels.data(), visible);
+@@ -554,7 +558,9 @@ GifStepStatus GifDecoder::DecodeNextFrame(GifFrameInfo& out_frame) {
+   }
+   GifCodes codes(state->reader);
+   GifRows rows(*state, frame);
+-  if (!state->lzw.Decode(frame.code_size, codes, rows) || !codes.Finish()) {
++  // Like browsers, keep what could be decoded when the image data is damaged or incomplete.
++  state->lzw.Decode(frame.code_size, codes, rows);
++  if (!codes.Finish()) {
+     return FrameError(*state, state->reader.Error());
+   }
+   if (state->staging != nullptr) {

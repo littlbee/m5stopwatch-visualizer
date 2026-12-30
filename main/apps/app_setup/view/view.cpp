@@ -456,10 +456,11 @@ SettingsView::Action SettingsView::drawMenu(PageBuilder& page)
 {
     struct MenuGroup {
         const char* title;
-        std::array<const char*, 4> items;
+        std::array<const char*, 5> items;
     };
     const std::array menu{
-        MenuGroup{"Device", {"Brightness", "Volume", "Button", "Wi-Fi"}},
+        MenuGroup{"Device", {"Brightness", "Volume", "Button", "Wi-Fi",
+                   GetHAL().isDisplayFlipped() ? "Flip Display: On" : "Flip Display: Off"}},
         MenuGroup{"Time & Date", {"Set Time", "Set Date", nullptr}},
         MenuGroup{"Firmware", {_version.c_str(), nullptr, nullptr}},
         MenuGroup{"Diagnostics", {GetHAL().supportsMultiTouch() ? "Touch Test" : nullptr, nullptr, nullptr}}};
@@ -506,12 +507,16 @@ SettingsView::Action SettingsView::drawMenu(PageBuilder& page)
             open(Page::Wifi);
             break;
         case 4:
-            return Action::SetTime;
+            GetHAL().setDisplayFlipped(!GetHAL().isDisplayFlipped(), true);
+            _needs_frame = true;
+            break;
         case 5:
-            return Action::SetDate;
+            return Action::SetTime;
         case 6:
-            return Action::Version;
+            return Action::SetDate;
         case 7:
+            return Action::Version;
+        case 8:
             open(Page::TouchTest);
             break;
         default:
@@ -527,7 +532,7 @@ void SettingsView::drawTouchTest(mcui::render::Canvas& canvas, const Rect& scree
     if (_touch_test_help) return;
 
     label(canvas, 1091, {0, 39, screen.width, 44}, "Touch Test", LauncherTitleFont, White, true);
-    label(canvas, 1092, {0, int16_t(screen.height - 69), screen.width, 28}, "Left button to go back", UiMontserrat24,
+    label(canvas, 1092, {0, int16_t(screen.height - 69), screen.width, 28}, "Button A to go back", UiMontserrat24,
           Color::FromHex(0xa8a8a8), true);
 }
 

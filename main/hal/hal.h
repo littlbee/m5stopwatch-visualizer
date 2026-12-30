@@ -20,6 +20,10 @@
 #include <M5GFX.h>
 #include <mooncake_ui/render/owned_surface.h>
 
+namespace badge {
+class GifPlayback;
+}
+
 /**
  * @brief
  *
@@ -127,6 +131,13 @@ public:
     void setBackLightBrightness(int brightness, bool saveToSettings = false);
     int getBackLightBrightness(bool loadFromSettings = false);
 
+    // Turns picture, touch and motion data by 180 degrees, for a watch that hangs upside down.
+    void setDisplayFlipped(bool flipped, bool saveToSettings = false);
+    bool isDisplayFlipped() const
+    {
+        return _display_flipped.load(std::memory_order_relaxed);
+    }
+
     // M5GFX
     LGFX_Device& getDisplay();
     // Bracket a complete direct-drawn frame while automatic display updates are paused.
@@ -160,7 +171,14 @@ public:
 
     struct AudioSpectrumFrame {
         static constexpr std::size_t bandCount = 20;
+        static constexpr std::size_t waveCount = 128;
         std::array<float, bandCount> bands     = {};
+        std::array<float, bandCount> rawBands  = {};  // magnitudes before normalization
+        std::array<float, waveCount> wave      = {};  // waveform, starts on a rising zero crossing
+        // Full scale is 1.0 at the highest microphone gain. Louder sounds go above that.
+        float rms                              = 0.0f;
+        float weightedRms                      = 0.0f;  // the same with A-weighting
+        uint32_t sequence                      = 0;  // increments with every processed frame
         float peakFrequencyHz                  = 0.0f;
     };
     void updateAudioSpectrum();
@@ -223,7 +241,9 @@ public:
     WifiStatus getWifiStatus();
 
     /* ---------------------------------- Badge --------------------------------- */
-    bool loadBadgeImage(mcui::render::OwnedSurface& image, mcui::render::PixelFormat format, int direction);
+    // Loads a still image into the surface, or starts the animation if the slot holds a GIF.
+    bool loadBadgeImage(mcui::render::OwnedSurface& image, badge::GifPlayback& animation,
+                        mcui::render::PixelFormat format, int direction);
     void startBadgeEditModeViaAp(std::function<void(std::string_view)> onLog);
 
     /* ---------------------------------- Guide --------------------------------- */
@@ -244,6 +264,7 @@ private:
     mutable portMUX_TYPE _input_lock = portMUX_INITIALIZER_UNLOCKED;
     TouchSample _touch_sample;
     ImuData _imu_data;
+    std::atomic_bool _display_flipped{false};
     std::atomic_bool _imu_requested{false};
     std::atomic_bool _input_fallback{false};
     ButtonConfig _btn_config;

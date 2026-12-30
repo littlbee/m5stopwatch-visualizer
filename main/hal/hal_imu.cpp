@@ -45,6 +45,10 @@ void Hal::sample_imu()
         bmi270_bmm150_sensor_read_gyroscope(_imu_sensor, &values.gyroY, &values.gyroX, &values.gyroZ) == ESP_OK;
     if (!accel_read && !gyro_read) return;
 
+    if (isDisplayFlipped()) {
+        for (float* axis : {&values.accelX, &values.accelY, &values.gyroX, &values.gyroY}) *axis = -*axis;
+    }
+
     portENTER_CRITICAL(&_input_lock);
     if (accel_read) {
         _imu_data.accelX = values.accelX;

@@ -1,3 +1,10 @@
+config STOPWATCH_DEMO_APPS
+    bool "Include the other M5Stack user demo apps"
+    default n
+    help
+        Adds the alarm clock, watch face, stopwatch, IMU, FFT, lucky wheel and
+        FluidBox apps of the original user demo to the launcher.
+
 config STOPWATCH_FFT_VECTOR
     bool
     default y
@@ -7,6 +14,7 @@ config STOPWATCH_BADGE_CODECS
     bool
     default y
     select MCUI_RENDER_CODEC_JPEG
+    select MCUI_RENDER_CODEC_GIF
 
 menu "StopWatch diagnostics"
 

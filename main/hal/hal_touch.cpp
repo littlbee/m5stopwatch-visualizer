@@ -6,6 +6,8 @@
 #include "hal.h"
 #include "drivers/cst820/cst820.h"
 #include "drivers/cst9217/cst9217.h"
+#include "display_probe/round_screen_mask.h"
+#include <algorithm>
 #include <memory>
 #include <mooncake_log.h>
 #include <string_view>
@@ -17,6 +19,15 @@ constexpr std::string_view Tag         = "HAL-Touch";
 constexpr gpio_num_t TouchInterruptPin = GPIO_NUM_13;
 std::unique_ptr<Cst820> cst820;
 std::unique_ptr<Cst9217> cst9217;
+
+template <class Point>
+void flip(Point& point)
+{
+    constexpr int Last = display_probe::ScreenHeight - 1;
+    if (point.x < 0 || point.y < 0) return;
+    point.x = std::clamp(Last - point.x, 0, Last);
+    point.y = std::clamp(Last - point.y, 0, Last);
+}
 
 }  // namespace
 
@@ -54,11 +65,16 @@ bool Hal::sample_touch(TouchSample& sample)
         if (!cst820->read()) return false;
         const int count = cst820->getFingerNum();
         if (count > 0) sample.point = {count, cst820->getX(), cst820->getY()};
+        if (isDisplayFlipped()) flip(sample.point);
         return true;
     }
 
     Cst9217::Point contact;
     if (!cst9217 || !cst9217->read(contact, sample.contacts)) return false;
     if (contact.id >= 0) sample.point = {1, contact.x, contact.y};
+    if (isDisplayFlipped()) {
+        flip(sample.point);
+        for (auto& finger : sample.contacts) flip(finger);
+    }
     return true;
 }

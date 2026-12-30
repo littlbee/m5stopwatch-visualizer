@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "app_badge.h"
-#include <icon_badge.h>
+#include <icon_images.h>
 #include <hal/hal.h>
 #include <mooncake.h>
 #include <mooncake_log.h>
@@ -12,8 +12,8 @@
 
 AppBadge::AppBadge()
 {
-    setAppInfo().name = "Badge";
-    setAppInfo().icon = const_cast<mcui::render::SurfaceView*>(&stopwatch_assets::icon_badge);
+    setAppInfo().name = "Images";
+    setAppInfo().icon = const_cast<mcui::render::SurfaceView*>(&stopwatch_assets::icon_images);
 }
 
 void AppBadge::onCreate()
@@ -45,6 +45,7 @@ void AppBadge::onRunning()
 
     if (_badge_view->update()) {
         mclog::info("start badge edit mode");
+        _badge_view->closeImage();
         _badge_view->showEditorMessage("");
         GetHAL().startBadgeEditModeViaAp([&](std::string_view message) { _badge_view->showEditorMessage(message); });
         _badge_view->loadImage();

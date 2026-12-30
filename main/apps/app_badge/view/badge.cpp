@@ -134,9 +134,20 @@ BadgeView::BadgeView()
 
 void BadgeView::loadImage(int direction)
 {
-    _has_image = GetHAL().loadBadgeImage(_image, _caps.format, direction);
+    _animation.close();
+    _has_image = GetHAL().loadBadgeImage(_image, _animation, _caps.format, direction);
     ++_image_version;
+    // An animation draws without the compositor, which then no longer knows what is on the screen.
+    _compositor.InvalidateAll();
     render();
+}
+
+void BadgeView::closeImage()
+{
+    _animation.close();
+    _image.Destroy();
+    _has_image = false;
+    _compositor.InvalidateAll();
 }
 
 bool BadgeView::update()
@@ -170,6 +181,13 @@ bool BadgeView::update()
         if (_gesture.Tick(now, events, std::size(events)) == 2 && events[1].type == GestureType::kLongPress) {
             _gesture.Reset();
             _confirming = true;
+            if (_animation.isOpen()) {
+                // Freeze the animation and use the current frame as background of the dialog.
+                _animation.stop();
+                _animation.snapshot(_image, _caps.format);
+                ++_image_version;
+                _compositor.InvalidateAll();
+            }
             render();
         }
         return false;
@@ -190,7 +208,14 @@ bool BadgeView::update()
             _confirming     = false;
             _buttons        = {};
             _press_progress = {};
-            if (!edit) render();
+            if (!edit) {
+                if (_animation.isOpen()) {
+                    _image.Destroy();
+                    _animation.resume();
+                } else {
+                    render();
+                }
+            }
             return edit;
         }
         const int next = std::clamp(_press_progress[i] + (tapped.pressed ? dt : -dt), 0, PressTransitionMs);
@@ -209,6 +234,9 @@ void BadgeView::showEditorMessage(std::string_view message)
 
 void BadgeView::render(bool editor, std::string_view message)
 {
+    // A running animation owns the display.
+    if (!editor && !_confirming && _animation.isOpen()) return;
+
     const Rect screen{0, 0, _caps.width, _caps.height};
     _list.Clear();
     mcui::render::Canvas canvas(_list, screen);
@@ -216,12 +244,12 @@ void BadgeView::render(bool editor, std::string_view message)
     if (editor) {
         draw_message(canvas, screen, message, White);
     } else {
-        if (_has_image) {
+        if (_has_image && _image.Valid()) {
             const auto image  = _image.View();
             const auto bounds = centered(screen, image.width, image.height);
             canvas.BlitSurface(2, image, {bounds.x, bounds.y}, _image_version);
         } else {
-            draw_message(canvas, screen, "Tap and hold to change image", Hint);
+            draw_message(canvas, screen, "Tap and hold to upload images", Hint);
         }
 
         if (_confirming) {
@@ -229,11 +257,13 @@ void BadgeView::render(bool editor, std::string_view message)
             const auto edit   = button_bounds(dialog, true);
             const auto cancel = button_bounds(dialog, false);
             canvas.RoundRect(3, dialog, 58, Panel, 3, Border);
-            canvas.Text(4, {int16_t(dialog.x + 52), int16_t(dialog.y + 43)}, "Enter badge edit?", LauncherTitleFont,
-                        White);
+            constexpr const char* question = "Upload images?";
+            const int title_width          = text_width(question, LauncherTitleFont);
+            canvas.Text(4, {int16_t(dialog.x + (dialog.width - title_width) / 2), int16_t(dialog.y + 43)}, question,
+                        LauncherTitleFont, White);
             draw_button(canvas, 5, edit, Confirm, _press_progress[0]);
             draw_button(canvas, 6, cancel, Cancel, _press_progress[1]);
-            draw_label(canvas, 7, edit, "Edit", pressed_color(ConfirmText, _press_progress[0]));
+            draw_label(canvas, 7, edit, "Start", pressed_color(ConfirmText, _press_progress[0]));
             draw_label(canvas, 8, cancel, "Cancel", pressed_color(White, _press_progress[1]));
         }
     }

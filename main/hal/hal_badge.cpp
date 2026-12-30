@@ -4,11 +4,14 @@
  * SPDX-License-Identifier: MIT
  */
 #include "hal.h"
+#include "badge_gif.h"
 #include "badge_image.h"
 #include "utils/config_ap/config_ap.h"
 
 #include <esp_heap_caps.h>
+#include <esp_vfs_fat.h>
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cstdlib>
 #include <cstdio>
@@ -26,8 +29,11 @@ namespace {
 
 constexpr const char* _badge_dir            = "/spiflash/badge";
 constexpr const char* _active_slot_file     = "/spiflash/badge/active_slot.txt";
-constexpr std::size_t _max_badge_slot_count = 6;
-constexpr std::string_view _jpeg_extensions[]{"jpg", "jpeg"};
+constexpr std::size_t _max_badge_slot_count = 12;
+constexpr std::string_view _image_extensions[]{"jpg", "jpeg", "gif"};
+constexpr std::string_view _view_extension{"cfg"};       // zoom and position of a GIF
+constexpr std::string_view _thumbnail_extension{"thb"};  // small JPEG for the upload page
+constexpr int _max_gif_pixels = 800 * 800;
 
 using namespace mcui::render;
 
@@ -83,7 +89,9 @@ bool write_text_file(const std::string& path, std::string_view text)
     return true;
 }
 
-bool write_binary_file(const std::string& path, const std::vector<uint8_t>& data)
+// Streams an upload into a file. A half finished file is removed again.
+bool write_upload(const std::string& path, const badge::config_ap::UploadRequest& request,
+                  const badge::config_ap::UploadReader& read)
 {
     FILE* file = fopen(path.c_str(), "wb");
     if (file == nullptr) {
@@ -91,14 +99,30 @@ bool write_binary_file(const std::string& path, const std::vector<uint8_t>& data
         return false;
     }
 
-    const size_t written = data.empty() ? 0 : fwrite(data.data(), 1, data.size(), file);
-    fclose(file);
-    if (written != data.size()) {
-        mclog::tagError(_tag, "failed to write file: {}", path);
-        return false;
+    constexpr std::size_t chunk_bytes = 16 * 1024;
+    std::vector<uint8_t> chunk(chunk_bytes);
+    std::size_t total = 0;
+    bool ok           = true;
+    while (ok && total < request.size) {
+        // Fill the chunk first: many small writes are slow on flash.
+        std::size_t filled = 0;
+        while (filled < chunk.size() && total + filled < request.size) {
+            const int bytes = read(chunk.data() + filled, chunk.size() - filled);
+            if (bytes <= 0) {
+                ok = false;
+                break;
+            }
+            filled += static_cast<std::size_t>(bytes);
+        }
+        ok = ok && fwrite(chunk.data(), 1, filled, file) == filled;
+        total += filled;
     }
-
-    return true;
+    ok = fclose(file) == 0 && ok;
+    if (!ok) {
+        mclog::tagError(_tag, "failed to write file: {}", path);
+        unlink(path.c_str());
+    }
+    return ok;
 }
 
 std::string read_text_file(const std::string& path)
@@ -108,7 +132,7 @@ std::string read_text_file(const std::string& path)
         return {};
     }
 
-    char buffer[32]   = {};
+    char buffer[96]   = {};
     const size_t size = fread(buffer, 1, sizeof(buffer) - 1, file);
     fclose(file);
 
@@ -137,7 +161,7 @@ std::size_t read_active_slot()
 
 std::string find_slot_image(std::size_t slot)
 {
-    for (const auto extension : _jpeg_extensions) {
+    for (const auto extension : _image_extensions) {
         std::string path = slot_image_path(slot, extension);
         if (access(path.c_str(), R_OK) == 0) {
             return path;
@@ -147,28 +171,32 @@ std::string find_slot_image(std::size_t slot)
     return {};
 }
 
-bool read_binary_file(const std::string& path, std::vector<uint8_t>& data)
+std::size_t file_size(const std::string& path)
 {
-    FILE* file = fopen(path.c_str(), "rb");
-    if (file == nullptr) {
-        return false;
-    }
+    struct stat info{};
+    return stat(path.c_str(), &info) == 0 ? static_cast<std::size_t>(info.st_size) : 0;
+}
 
-    if (fseek(file, 0, SEEK_END) != 0) {
-        fclose(file);
-        return false;
-    }
-    const long size = ftell(file);
-    if (size < 0) {
-        fclose(file);
-        return false;
-    }
-    rewind(file);
+std::size_t free_storage()
+{
+    uint64_t total = 0, available = 0;
+    return esp_vfs_fat_info("/spiflash", &total, &available) == ESP_OK ? static_cast<std::size_t>(available) : 0;
+}
 
-    data.resize(static_cast<std::size_t>(size));
-    const size_t read_size = data.empty() ? 0 : fread(data.data(), 1, data.size(), file);
-    fclose(file);
-    return read_size == data.size();
+bool is_gif(const std::string& path)
+{
+    return path.ends_with(".gif");
+}
+
+badge::config_ap::ImageView read_view(std::size_t slot)
+{
+    badge::config_ap::ImageView view;
+    const std::string text = read_text_file(slot_image_path(slot, _view_extension));
+    unsigned background    = 0;
+    if (sscanf(text.c_str(), "%f %f %f %x", &view.scale, &view.x, &view.y, &background) == 4) {
+        view.background = background;
+    }
+    return view;
 }
 
 bool is_slot_available(std::size_t slot)
@@ -204,10 +232,21 @@ std::size_t find_first_available_slot()
     return _max_badge_slot_count;
 }
 
-bool load_badge_slot(OwnedSurface& image, PixelFormat format, std::size_t slot)
+bool load_badge_slot(OwnedSurface& image, badge::GifPlayback& animation, PixelFormat format, std::size_t slot)
 {
     const std::string path = find_slot_image(slot);
     if (path.empty()) return false;
+    animation.close();
+    if (is_gif(path)) {
+        image.Destroy();
+        if (!animation.start(path, read_view(slot))) {
+            mclog::tagWarn(_tag, "could not play GIF in slot {}", slot);
+            return false;
+        }
+        persist_active_slot(slot);
+        return true;
+    }
+
     const std::unique_ptr<FILE, decltype(&fclose)> file(fopen(path.c_str(), "rb"), fclose);
     if (!file) return false;
 
@@ -252,38 +291,38 @@ badge::config_ap::BadgeState make_badge_state()
     badge::config_ap::BadgeState state;
     state.slotCount  = _max_badge_slot_count;
     state.activeSlot = read_active_slot();
+    state.freeBytes  = free_storage();
     state.slots.reserve(_max_badge_slot_count);
 
     for (std::size_t slot = 0; slot < _max_badge_slot_count; ++slot) {
-        const bool has_image = is_slot_available(slot);
+        const std::string path = find_slot_image(slot);
+        const bool has_image   = !path.empty();
         state.slots.push_back({
-            .slot     = slot,
-            .hasImage = has_image,
-            .isActive = has_image && slot == state.activeSlot,
+            .slot       = slot,
+            .hasImage   = has_image,
+            .isActive   = has_image && slot == state.activeSlot,
+            .isAnimated = is_gif(path),
+            .size       = has_image ? file_size(path) : 0,
         });
     }
 
     return state;
 }
 
-bool get_badge_image(std::size_t slot, std::vector<uint8_t>& image, std::string& message)
+bool get_badge_image(std::size_t slot, std::string& path, std::string& mime, std::string& message)
 {
-    if (slot >= _max_badge_slot_count) {
-        message = "invalid badge slot";
-        return false;
-    }
-
-    const std::string path = find_slot_image(slot);
+    path = slot < _max_badge_slot_count ? find_slot_image(slot) : std::string{};
     if (path.empty()) {
         message = "badge image not found";
         return false;
     }
+    mime = is_gif(path) ? "image/gif" : "image/jpeg";
 
-    if (!read_binary_file(path, image)) {
-        message = "failed to read image file";
-        return false;
+    const std::string thumbnail = slot_image_path(slot, _thumbnail_extension);
+    if (access(thumbnail.c_str(), R_OK) == 0) {
+        path = thumbnail;
+        mime = "image/jpeg";
     }
-
     return true;
 }
 
@@ -314,12 +353,15 @@ bool delete_badge_slot(std::size_t slot, std::string& message)
     }
 
     bool deleted = false;
-    for (const auto extension : _jpeg_extensions) {
+    for (const auto extension : _image_extensions) {
         const std::string path = slot_image_path(slot, extension);
         if (unlink(path.c_str()) == 0) {
             deleted = true;
         }
     }
+
+    unlink(slot_image_path(slot, _view_extension).c_str());
+    unlink(slot_image_path(slot, _thumbnail_extension).c_str());
 
     if (!deleted) {
         message = "badge image not found";
@@ -339,40 +381,105 @@ bool delete_badge_slot(std::size_t slot, std::string& message)
     return true;
 }
 
-bool save_badge_upload(const badge::config_ap::UploadRequest& request, std::string& message)
+// Reads the header of a stored upload, so a file that cannot be shown never replaces a good one.
+bool check_upload(const std::string& path, bool gif, std::string& message)
 {
+    const std::unique_ptr<FILE, decltype(&fclose)> file(fopen(path.c_str(), "rb"), fclose);
+    std::array<uint8_t, 16> head{};
+    const std::size_t bytes = file ? fread(head.data(), 1, head.size(), file.get()) : 0;
+    if (gif) {
+        const std::string_view magic(reinterpret_cast<const char*>(head.data()), 6);
+        const int width  = head[6] | (head[7] << 8);
+        const int height = head[8] | (head[9] << 8);
+        if (bytes < 13 || (magic != "GIF87a" && magic != "GIF89a") || width == 0 || height == 0) {
+            message = "this is not a valid GIF";
+            return false;
+        }
+        if (width * height > _max_gif_pixels) {
+            message = "GIF is too large, resize it to 800x800 pixels or less";
+            return false;
+        }
+        return true;
+    }
+
+    if (bytes == 0) {
+        message = "failed to read the stored image";
+        return false;
+    }
+    rewind(file.get());
+    const ReadStream stream{
+        .read = +[](void* source, uint8_t* dst, std::size_t size) -> int32_t {
+            return static_cast<int32_t>(fread(dst, 1, size, static_cast<FILE*>(source)));
+        },
+        .user_data = file.get(),
+    };
+    ImageInfo info{};
+    if (ProbeJpegHeader(stream, info) != CodecStatus::kOk) {
+        message = "only baseline JPEG images are supported";
+        return false;
+    }
+    return true;
+}
+
+bool replace_file(const std::string& from, const std::string& to)
+{
+    if (unlink(to.c_str()) != 0 && errno != ENOENT) return false;
+    return rename(from.c_str(), to.c_str()) == 0;
+}
+
+bool save_badge_upload(const badge::config_ap::UploadRequest& request, const badge::config_ap::UploadReader& read,
+                       std::string& message)
+{
+    using badge::config_ap::UploadKind;
     if (request.slot >= _max_badge_slot_count) {
         message = "invalid badge slot";
         return false;
     }
-    if (request.data.empty()) {
+    if (request.size == 0) {
         message = "empty upload body";
-        return false;
-    }
-    ImageInfo info{};
-    if (ProbeJpegHeader(request.data.data(), request.data.size(), info) != CodecStatus::kOk) {
-        message = "only baseline JPEG images are supported";
         return false;
     }
     if (!ensure_badge_dir()) {
         message = "failed to create badge directory";
         return false;
     }
+    const std::size_t available = free_storage();
+    if (request.size + 32 * 1024 > available) {
+        message = "not enough storage: " + std::to_string(request.size / 1024) + " KB needed, " +
+                  std::to_string(available / 1024) + " KB free. Delete another image first";
+        return false;
+    }
 
-    const std::string final_path = slot_image_path(request.slot, _jpeg_extensions[0]);
-    const std::string temp_path  = final_path + ".tmp";
-    if (!write_binary_file(temp_path, request.data)) {
+    const bool gif              = request.kind == UploadKind::Gif;
+    const std::string temp_path = slot_image_path(request.slot, "tmp");
+    if (!write_upload(temp_path, request, read)) {
         message = "failed to store image";
         return false;
     }
-
-    if (unlink(final_path.c_str()) != 0 && errno != ENOENT) {
+    if (request.kind == UploadKind::Thumbnail) {
+        const bool stored = is_slot_available(request.slot) &&
+                            replace_file(temp_path, slot_image_path(request.slot, _thumbnail_extension));
+        if (!stored) unlink(temp_path.c_str());
+        message = stored ? "thumbnail stored" : "failed to store thumbnail";
+        return stored;
+    }
+    if (!check_upload(temp_path, gif, message)) {
         unlink(temp_path.c_str());
-        message = "failed to replace existing image";
         return false;
     }
 
-    if (rename(temp_path.c_str(), final_path.c_str()) != 0) {
+    // The slot may hold a file of the other type, so clear all of them.
+    for (const auto extension : _image_extensions) unlink(slot_image_path(request.slot, extension).c_str());
+    unlink(slot_image_path(request.slot, _thumbnail_extension).c_str());
+    unlink(slot_image_path(request.slot, _view_extension).c_str());
+    if (gif) {
+        char view[96] = {};
+        snprintf(view, sizeof(view), "%.5f %.3f %.3f %06x", request.view.scale, request.view.x, request.view.y,
+                 static_cast<unsigned>(request.view.background));
+        write_text_file(slot_image_path(request.slot, _view_extension), view);
+    }
+    const std::string final_path = slot_image_path(request.slot, gif ? "gif" : "jpg");
+    if (!replace_file(temp_path, final_path)) {
         unlink(temp_path.c_str());
         message = "failed to finalize image";
         return false;
@@ -390,19 +497,20 @@ bool save_badge_upload(const badge::config_ap::UploadRequest& request, std::stri
 
 }  // namespace
 
-bool Hal::loadBadgeImage(OwnedSurface& image, PixelFormat format, int direction)
+bool Hal::loadBadgeImage(OwnedSurface& image, badge::GifPlayback& animation, PixelFormat format, int direction)
 {
     const int active = read_active_slot();
     const int slots  = _max_badge_slot_count;
-    if (direction == 0 && load_badge_slot(image, format, active)) return true;
+    if (direction == 0 && load_badge_slot(image, animation, format, active)) return true;
 
     for (int step = 0; step < slots; ++step) {
         // On open select the saved slot then scan from the beginning. A/B wrap from the saved slot.
         const int slot = direction == 0 ? step : (active + direction * (step + 1) + slots) % slots;
         if (slot == active && direction == 0) continue;
-        if (load_badge_slot(image, format, slot)) return true;
+        if (load_badge_slot(image, animation, format, slot)) return true;
     }
 
+    animation.close();
     image.Destroy();
     return false;
 }

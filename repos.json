@@ -12,7 +12,8 @@
     {
         "url": "https://github.com/m5stack/M5GFX.git",
         "path": "components/M5GFX",
-        "branch": "0.2.19"
+        "branch": "0.2.19",
+        "patch": "patches/M5GFX.patch"
     },
     {
         "url": "https://github.com/bblanchon/ArduinoJson.git",
@@ -40,6 +41,7 @@
     {
         "url": "https://github.com/Forairaaaaa/mooncake-ui.git",
         "path": "components/mooncake-ui",
-        "branch": "6a9caa81d7e653146f651a50481825bb29219621"
+        "branch": "6a9caa81d7e653146f651a50481825bb29219621",
+        "patch": "patches/mooncake-ui.patch"
     }
 ]

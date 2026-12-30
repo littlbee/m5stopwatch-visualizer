@@ -5,7 +5,9 @@
  */
 #include "config_ap.h"
 
+#include <algorithm>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -34,8 +36,8 @@ constexpr const char* _tag                   = "Badge-ConfigAp";
 constexpr const char* _ap_ssid_prefix        = "M5StopWatch";
 constexpr const char* _ap_url                = "http://192.168.4.1";
 constexpr EventBits_t _exit_requested_bit    = BIT0;
-constexpr std::size_t _max_upload_size_bytes = 2 * 1024 * 1024;
 constexpr const char* _json_content_type     = "application/json";
+constexpr std::size_t _send_chunk_bytes      = 4096;
 
 extern const char badge_config_ap_html_start[] asm("_binary_badge_config_ap_html_start");
 extern const char badge_config_ap_html_end[] asm("_binary_badge_config_ap_html_end");
@@ -214,6 +216,7 @@ private:
     {
         httpd_config_t config    = HTTPD_DEFAULT_CONFIG();
         config.max_uri_handlers  = 24;
+        config.stack_size        = 8192;
         config.recv_wait_timeout = 15;
         config.send_wait_timeout = 15;
         config.uri_match_fn      = httpd_uri_match_wildcard;
@@ -345,7 +348,7 @@ private:
 
     static bool parse_slot_from_query(httpd_req_t* req, std::size_t& slot)
     {
-        char query[64] = {};
+        char query[192] = {};
         if (httpd_req_get_url_query_len(req) <= 0 || httpd_req_get_url_query_str(req, query, sizeof(query)) != ESP_OK) {
             return false;
         }
@@ -357,6 +360,24 @@ private:
 
         slot = static_cast<std::size_t>(strtoul(slot_value, nullptr, 10));
         return true;
+    }
+
+    static void parse_upload_options(httpd_req_t* req, UploadRequest& upload)
+    {
+        char query[192] = {};
+        if (httpd_req_get_url_query_str(req, query, sizeof(query)) != ESP_OK) return;
+        char value[24]     = {};
+        const auto has_key = [&](const char* key) {
+            return httpd_query_key_value(query, key, value, sizeof(value)) == ESP_OK;
+        };
+        if (has_key("type")) {
+            if (std::string_view(value) == "gif") upload.kind = UploadKind::Gif;
+            if (std::string_view(value) == "thumb") upload.kind = UploadKind::Thumbnail;
+        }
+        if (has_key("scale")) upload.view.scale = strtof(value, nullptr);
+        if (has_key("x")) upload.view.x = strtof(value, nullptr);
+        if (has_key("y")) upload.view.y = strtof(value, nullptr);
+        if (has_key("bg")) upload.view.background = strtoul(value, nullptr, 16) & 0xFFFFFF;
     }
 
     static void send_json(httpd_req_t* req, const std::string& body)
@@ -372,6 +393,7 @@ private:
         json += "\"apUrl\":\"" + std::string(_ap_url) + "\",";
         json += "\"slotCount\":" + std::to_string(state.slotCount) + ",";
         json += "\"activeSlot\":" + std::to_string(state.activeSlot) + ",";
+        json += "\"freeBytes\":" + std::to_string(state.freeBytes) + ",";
         json += "\"slots\":[";
         for (std::size_t index = 0; index < state.slots.size(); ++index) {
             const auto& slot = state.slots[index];
@@ -382,6 +404,8 @@ private:
             json += "\"slot\":" + std::to_string(slot.slot) + ",";
             json += "\"hasImage\":" + std::string(slot.hasImage ? "true" : "false") + ",";
             json += "\"isActive\":" + std::string(slot.isActive ? "true" : "false") + ",";
+            json += "\"isAnimated\":" + std::string(slot.isAnimated ? "true" : "false") + ",";
+            json += "\"size\":" + std::to_string(slot.size) + ",";
             json += "\"imageUrl\":\"/badge/image?slot=" + std::to_string(slot.slot) + "\"";
             json += "}";
         }
@@ -427,16 +451,26 @@ private:
             return ESP_FAIL;
         }
 
-        std::vector<uint8_t> image;
+        std::string path;
+        std::string mime;
         std::string message;
-        if (!self->_callbacks.onGetImage(slot, image, message)) {
+        if (!self->_callbacks.onGetImage(slot, path, mime, message)) {
             httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, message.empty() ? "image not found" : message.c_str());
             return ESP_FAIL;
         }
 
-        httpd_resp_set_type(req, "image/jpeg");
-        httpd_resp_send(req, reinterpret_cast<const char*>(image.data()), image.size());
-        return ESP_OK;
+        const std::unique_ptr<FILE, decltype(&fclose)> file(fopen(path.c_str(), "rb"), fclose);
+        if (!file) {
+            httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "image not found");
+            return ESP_FAIL;
+        }
+        httpd_resp_set_type(req, mime.c_str());
+        httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+        std::vector<char> chunk(_send_chunk_bytes);
+        while (const std::size_t bytes = fread(chunk.data(), 1, chunk.size(), file.get())) {
+            if (httpd_resp_send_chunk(req, chunk.data(), bytes) != ESP_OK) return ESP_FAIL;
+        }
+        return httpd_resp_send_chunk(req, nullptr, 0);
     }
 
     static esp_err_t handle_set_active(httpd_req_t* req)
@@ -519,8 +553,8 @@ private:
             return ESP_FAIL;
         }
 
-        if (req->content_len <= 0 || static_cast<std::size_t>(req->content_len) > _max_upload_size_bytes) {
-            httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "invalid upload size");
+        if (req->content_len <= 0) {
+            httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "empty upload");
             return ESP_FAIL;
         }
 
@@ -531,20 +565,20 @@ private:
             return ESP_FAIL;
         }
 
-        upload_request.data.resize(static_cast<std::size_t>(req->content_len));
-        std::size_t offset = 0;
-        while (offset < upload_request.data.size()) {
-            const int received = httpd_req_recv(req, reinterpret_cast<char*>(upload_request.data.data() + offset),
-                                                upload_request.data.size() - offset);
-            if (received <= 0) {
-                httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "failed to read upload body");
-                return ESP_FAIL;
-            }
-            offset += static_cast<std::size_t>(received);
-        }
+        upload_request.size = static_cast<std::size_t>(req->content_len);
+        parse_upload_options(req, upload_request);
+
+        std::size_t remaining = upload_request.size;
+        const auto reader     = [req, &remaining](uint8_t* buffer, std::size_t capacity) -> int {
+            if (remaining == 0) return 0;
+            const int received = httpd_req_recv(req, reinterpret_cast<char*>(buffer), std::min(capacity, remaining));
+            if (received <= 0) return -1;
+            remaining -= static_cast<std::size_t>(received);
+            return received;
+        };
 
         std::string message;
-        if (!self->_callbacks.onUpload(upload_request, message)) {
+        if (!self->_callbacks.onUpload(upload_request, reader, message)) {
             httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, message.empty() ? "save failed" : message.c_str());
             return ESP_FAIL;
         }

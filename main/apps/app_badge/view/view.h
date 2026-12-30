@@ -6,6 +6,7 @@
 #pragma once
 
 #include <array>
+#include <hal/badge_gif.h>
 #include <mooncake_ui/core/behaviors.h>
 #include <mooncake_ui/render/owned_surface.h>
 #include <mooncake_ui/render/software_rasterizer.h>
@@ -20,6 +21,7 @@ public:
     BadgeView();
 
     void loadImage(int direction = 0);
+    void closeImage();  // frees the memory before the upload server starts
     bool update();
     void showEditorMessage(std::string_view message);
 
@@ -43,6 +45,7 @@ private:
     std::mutex _editor_mutex;
 
     mcui::render::OwnedSurface _image;
+    badge::GifPlayback _animation;
     std::vector<uint16_t> _strip;
     std::array<mcui::render::DrawCmd, CommandCount> _commands{};
     std::array<mcui::render::DrawCmd, CommandCount> _previous{};
