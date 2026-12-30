@@ -64,25 +64,14 @@ Do this first if you only want to try it. You need Python and a USB-C data cable
 1. Install esptool: `python -m pip install esptool`
 2. Connect the watch. Hold the power button for about 2 seconds until the green LED lights up, then release it. The watch is now in download mode.
 3. Find the port: in Device Manager under "Ports (COM & LPT)", or run `python -m serial.tools.list_ports -v`. If you have several boards, unplug the watch and see which port disappears.
-4. Erase the flash. This is needed once, because the storage layout differs from the original demo. It also deletes images and settings from the old firmware:
-
-   ```
-   python -m esptool --chip esp32s3 --port COM5 erase_flash
-   ```
-5. Hold the power button again until the green LED lights up, then write the firmware (from the Releases page of this repository):
+4. Write the firmware file from the [Releases page](https://github.com/littlbee/m5stopwatch-visualizer/releases):
 
    ```
    python -m esptool --chip esp32s3 --port COM5 --baud 921600 write_flash 0x0 stopwatch-visualizer-firmware.bin
    ```
-6. Press the power button once to start the watch.
+5. Press the power button once to start the watch.
 
-Writing this file again later resets the settings but keeps the images, as long as you skip step 4.
-
-To update an installed version and keep both settings and images, write only the app, without erasing:
-
-```
-python -m esptool --chip esp32s3 --port COM5 --baud 921600 write_flash 0x20000 stopwatch-visualizer-update.bin
-```
+To update later, repeat steps 2 to 5 with the new file. Your settings, calibration and images stay. The first installation over another firmware replaces the images and settings of that firmware.
 
 ## Building with PlatformIO (Windows, macOS, Linux)
 
@@ -95,12 +84,7 @@ python -m esptool --chip esp32s3 --port COM5 --baud 921600 write_flash 0x20000 s
    ```
 
    The first build downloads ESP-IDF 5.5.5, the compiler and the M5Stack libraries, so it takes a while and needs several GB.
-4. Put the watch in download mode (hold power until the green LED lights up). Coming from another firmware, erase once, then enter download mode again:
-
-   ```
-   pio run -e m5stack-stopwatch -t erase --upload-port COM5
-   ```
-5. Flash, then press the power button once:
+4. Put the watch in download mode (hold power until the green LED lights up), flash, then press the power button once:
 
    ```
    pio run -e m5stack-stopwatch -t upload --upload-port COM5
@@ -113,11 +97,10 @@ Needs [ESP-IDF v5.5.5](https://docs.espressif.com/projects/esp-idf/en/v5.5.5/esp
 ```
 python fetch_repos.py
 idf.py -DIDF_TARGET=esp32s3 build
-idf.py -p COM5 erase-flash
 idf.py -p COM5 flash
 ```
 
-Erase only the first time. Enter download mode before each of the last two commands.
+Enter download mode before the last command.
 
 ## Changing it
 
@@ -137,7 +120,7 @@ Erase only the first time. Enter download mode before each of the last two comma
 ## What changed compared to the user demo
 
 - New: `main/apps/app_visualizer`, `main/hal/badge_gif*`, `preview`, `patches/mooncake-ui.patch` (makes the GIF decoder accept files that browsers also accept) and `patches/M5GFX.patch` (flips the display).
-- Changed: image storage and upload page, extra microphone data and automatic gain in `hal_audio.cpp`, app list, and `partitions.csv`. The unused second firmware slot became image storage.
+- Changed: image storage and upload page, extra microphone data and automatic gain in `hal_audio.cpp`, app list, and `partitions.csv`. The unused second firmware slot became image storage, and the settings moved behind the app so that updates keep them.
 - Removed: the desktop simulator (`simu`) and the M5Stack GitHub workflows.
 
 ## Credits and license

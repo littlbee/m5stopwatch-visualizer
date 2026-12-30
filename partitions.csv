@@ -1,9 +1,11 @@
 # ESP-IDF Partition Table
 # The second app slot of the original demo was unused (no OTA update), its space now belongs to the images.
+# The settings (nvs) sit behind the app, out of reach of the merged firmware file. Flashing a new version at 0x0
+# therefore keeps settings and images.
 # Name,   Type, SubType, Offset,  Size, Flags
-nvs,      data, nvs,     0x9000,    0x4000,
 otadata,  data, ota,     0xd000,    0x2000,
 phy_init, data, phy,     0xf000,    0x1000,
-ota_0,    app,  ota_0,   0x20000,   0x4f0000,
+ota_0,    app,  ota_0,   0x20000,   0x4ec000,
+nvs,      data, nvs,     0x50c000,  0x4000,
 storage,  data, fat,     0x510000,  0xae0000,
 coredump, data, coredump,0xff0000,  0x10000,
